@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>まとめNOTE</title>
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@400;500;700&display=swap" rel="stylesheet">
+
+<!-- ★ Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged }
+    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+  import { getFirestore, collection, addDoc, getDocs, onSnapshot, query, orderBy, updateDoc, doc }
+    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+  // Cloudinaryを使うのでFirebase Storageは不要
+
+  // ============================================================
+  // ★★★ ここをあなたのFirebaseプロジェクトの値に書き換えてください ★★★
+  // Firebase Console → プロジェクト設定 → マイアプリ → CDN の値をコピー
+  // ============================================================
+  const firebaseConfig = {
+  apiKey: "AIzaSyA_1iGBUoTBgiihzGGgGZ7HjspY_ZyEz4g",
+  authDomain: "matome-note.firebaseapp.com",
+  projectId: "matome-note",
+  storageBucket: "matome-note.firebasestorage.app",
+  messagingSenderId: "401513744085",
+  appId: "1:401513744085:web:390ffe08016aec4f69845c"
+};
+
+  // ============================================================
+  // ★★★ 管理者のGoogleアカウントのUIDをここに追加してください ★★★
+  // UID は Firebase Console → Authentication → Users で確認できます
+  // ============================================================
+  const ADMIN_UIDS = [
+    "ADMIN_UID_HERE",       // 管理者
+    // "SUB_ADMIN_UID_HERE" // 副管理者（必要なら追加）
+  ];
+
+  const app  = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db   = getFirestore(app);
+  const provider = new GoogleAuthProvider();
+
+  // ===== Cloudinary設定 =====
+  const CLOUDINARY_CLOUD_NAME   = "dwrynzmic";
+  const CLOUDINARY_UPLOAD_PRESET = "dv9vp1rt";
+
+  let currentUser = null;
+  let currentGrade = 'all';
+
+  // ===== 認証 =====
+  onAuthStateChanged(auth, user => {
+    currentUser = user;
+    const loginBtn  = document.getElementById('loginBtn');
+    const userInfo  = document.getElementById('userInfo');
+    const userName  = document.getElementById('userName');
+    const applySection = document.getElementById('applySection');
+    const adminPanel   = document.getElementById('adminPanel');
+
+    if (user) {
+      loginBtn.style.display  = 'none';
+      userInfo.style.display  = 'flex';
+      userName.textContent    = user.displayName || user.email;
+      applySection.style.display = 'block';
+      adminPanel.style.display   = isAdmin(user) ? 'block' : 'none';
+    } else {
+      loginBtn.style.display  = 'block';
+      userInfo.style.display  = 'none';
+      applySection.style.display = 'none';
+      adminPanel.style.display   = 'none';
+    }
+  });
+
+  function isAdmin(user) {
+    return user && ADMIN_UIDS.includes(user.uid);
+  }
+
+  window.loginWithGoogle = async () => {
+    try { await signInWithPopup(auth, provider); }
+    catch(e) { showToast('⚠️ ログインに失敗しました'); }
+  };
+
+  window.logout = async () => {
+    await signOut(auth);
+    showToast('ログアウトしました');
+  };
+
+  // ===== ノート一覧をリアルタイム取得 =====
+  const notesRef = collection(db, 'notes');
+  const notesQuery = query(notesRef, orderBy('createdAt', 'desc'));
+
+  onSnapshot(notesQuery, snapshot => {
+    const notes = [];
+    snapshot.forEach(doc => notes.push({ id: doc.id, ...doc.data() }));
+    renderNotes(notes, currentGrade);
+    document.getElementById('cntNotes').textContent = notes.filter(n => n.status === 'approved').length;
+  });
+
+  function renderNotes(notes, grade) {
+    const grid = document.getElementById('notesGrid');
+    const approved = notes.filter(n => n.status === 'approved');
+    const filtered = grade === 'all' ? approved : approved.filter(n => n.grade === grade);
+
+    if (filtered.length === 0) {
+      grid.innerHTML = '<p style="color:var(--muted);grid-column:1/-1;text-align:center;padding:2rem;">まだノートがありません</p>';
+      return;
+    }
+
+    grid.innerHTML = filtered.map((n, i) => `
+      <div class="note-card" style="animation-delay:${i*0.05}s">
+        <div class="note-thumb" style="background:#FFF0F6">
+          <img src="${n.imageUrl}" alt="${n.unit}" style="width:100%;height:100%;object-fit:cover;">
+        </div>
+        <div class="note-info">
+          <span class="note-subject">${n.subject}</span>
+          <div class="note-title">${n.unit}</div>
+          <div class="note-meta">${n.grade} · ${n.userName || '匿名'}</div>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // タブ切り替え
+  document.getElementById('gradeTabs').addEventListener('click', e => {
+    const tab = e.target.closest('.grade-tab');
+    if (!tab) return;
+    document.querySelectorAll('.grade-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    currentGrade = tab.dataset.grade;
+    // 再レンダリングは onSnapshot が担う → 最新stateで再描画
+    onSnapshot(notesQuery, snapshot => {
+      const notes = [];
+      snapshot.forEach(doc => notes.push({ id: doc.id, ...doc.data() }));
+      renderNotes(notes, currentGrade);
+    });
+  });
+
+  // ===== 申請フォーム送信 =====
+  window.submitForm = async () => {
+    if (!currentUser) { showToast('⚠️ ログインしてください'); return; }
+
+    const grade   = document.getElementById('fGrade').value;
+    const subject = document.getElementById('fSubject').value;
+    const unit    = document.getElementById('fUnit').value.trim();
+    const comment = document.getElementById('fComment').value.trim();
+    const file    = document.getElementById('fFile').files[0];
+
+    if (!grade || !subject || !unit || !file) {
+      showToast('⚠️ 必須項目をすべて入力してください'); return;
+    }
+
+    const submitBtn = document.getElementById('submitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'アップロード中…';
+
+    try {
+      // 画像をCloudinaryにアップロード
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+      const cdnRes = await fetch(
+        `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`,
+        { method: 'POST', body: formData }
+      );
+      if (!cdnRes.ok) throw new Error('Cloudinaryアップロード失敗');
+      const cdnData = await cdnRes.json();
+      const imageUrl = cdnData.secure_url;
+
+      // Firestoreに申請データを保存（status: 'pending'）
+      await addDoc(collection(db, 'notes'), {
+        grade, subject, unit, comment, imageUrl,
+        status: 'pending',
+        userId: currentUser.uid,
+        userName: currentUser.displayName || '匿名',
+        createdAt: new Date()
+      });
+
+      document.getElementById('modalOverlay').classList.add('show');
+      // リセット
+      ['fGrade','fSubject','fUnit','fComment'].forEach(id => document.getElementById(id).value = '');
+      document.getElementById('fFile').value = '';
+      document.getElementById('uploadText').innerHTML = 'クリックして画像を選択<br><small>JPG・PNG・PDF 対応</small>';
+
+    } catch(e) {
+      console.error(e);
+      showToast('⚠️ 送信に失敗しました。もう一度お試しください。');
+    }
+
+    submitBtn.disabled = false;
+    submitBtn.textContent = '申請する 🚀';
+  };
+
+  // ===== 管理者パネル：承認待ち一覧 =====
+  window.loadPending = async () => {
+    const panel = document.getElementById('pendingList');
+    const snap  = await getDocs(query(notesRef, orderBy('createdAt', 'desc')));
+    const pending = [];
+    snap.forEach(d => { if (d.data().status === 'pending') pending.push({ id: d.id, ...d.data() }); });
+
+    if (pending.length === 0) {
+      panel.innerHTML = '<p style="color:var(--muted)">承認待ちの申請はありません ✅</p>';
+      return;
+    }
+
+    panel.innerHTML = pending.map(n => `
+      <div class="pending-card">
+        <img src="${n.imageUrl}" alt="${n.unit}" style="width:80px;height:80px;object-fit:cover;border-radius:8px;flex-shrink:0;">
+        <div style="flex:1">
+          <div style="font-weight:700">${n.unit}</div>
+          <div style="font-size:0.8rem;color:var(--muted)">${n.grade} / ${n.subject} · ${n.userName}</div>
+          ${n.comment ? `<div style="font-size:0.8rem;margin-top:0.3rem">${n.comment}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:0.5rem;flex-shrink:0">
+          <button class="approve-btn" onclick="approveNote('${n.id}')">承認</button>
+          <button class="reject-btn"  onclick="rejectNote('${n.id}')">却下</button>
+        </div>
+      </div>
+    `).join('');
+  };
+
+  window.approveNote = async (id) => {
+    await updateDoc(doc(db, 'notes', id), { status: 'approved' });
+    showToast('✅ 承認しました');
+    loadPending();
+  };
+
+  window.rejectNote = async (id) => {
+    await updateDoc(doc(db, 'notes', id), { status: 'rejected' });
+    showToast('🗑️ 却下しました');
+    loadPending();
+  };
+
+  // ===== ユーティリティ =====
+  window.closeModal = () => document.getElementById('modalOverlay').classList.remove('show');
+  window.updateFileName = (input) => {
+    document.getElementById('uploadText').innerHTML = input.files[0]
+      ? `✅ ${input.files[0].name}`
+      : 'クリックして画像を選択<br><small>JPG・PNG 対応</small>';
+  };
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2800);
+  }
+  window.showToast = showToast;
+  window.scrollTo2 = sel => document.querySelector(sel).scrollIntoView({ behavior:'smooth' });
+</script>
+
+<style>
+  :root {
+    --primary: #FF6B9D;
+    --secondary: #C084FC;
+    --accent: #38BDF8;
+    --bg: #FDFCFE;
+    --card: #FFFFFF;
+    --text: #2D1B4E;
+    --muted: #9B7EC8;
+    --border: #F0D6FF;
+  }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family:'Zen Maru Gothic',sans-serif; background:var(--bg); color:var(--text); }
+
+  /* nav */
+  nav {
+    position:sticky; top:0; z-index:100;
+    background:rgba(255,245,249,0.9); backdrop-filter:blur(12px);
+    border-bottom:2px solid var(--border);
+    padding:0 2rem; height:64px;
+    display:flex; align-items:center; justify-content:space-between;
+  }
+  .nav-logo {
+    font-size:1.2rem; font-weight:700;
+    background:linear-gradient(135deg,var(--primary),var(--secondary));
+    -webkit-background-clip:text; -webkit-text-fill-color:transparent;
+  }
+  .nav-right { display:flex; align-items:center; gap:1rem; }
+  #userInfo { display:none; align-items:center; gap:0.8rem; }
+  #userName { font-size:0.85rem; font-weight:700; color:var(--muted); }
+  .nav-btn {
+    background:linear-gradient(135deg,var(--primary),var(--secondary));
+    color:white; border:none; border-radius:20px;
+    padding:0.45rem 1.2rem; font-family:inherit; font-size:0.85rem; font-weight:700;
+    cursor:pointer; box-shadow:0 4px 12px #FF6B9D40;
+    transition:transform .15s,box-shadow .15s;
+  }
+  .nav-btn:hover { transform:translateY(-2px); box-shadow:0 6px 18px #FF6B9D60; }
+  .logout-btn {
+    background:none; border:2px solid var(--border); border-radius:20px;
+    padding:0.35rem 0.9rem; font-family:inherit; font-size:0.8rem;
+    color:var(--muted); cursor:pointer; transition:all .15s;
+  }
+  .logout-btn:hover { border-color:var(--primary); color:var(--primary); }
+
+  /* hero */
+  .hero { text-align:center; padding:4rem 2rem 2rem; }
+  .hero h1 { font-size:clamp(1.8rem,4vw,2.8rem); font-weight:700; margin-bottom:1rem; line-height:1.3; }
+  .grad { background:linear-gradient(135deg,var(--primary),var(--secondary),var(--accent)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+  .hero p { color:var(--muted); max-width:480px; margin:0 auto 2rem; line-height:1.8; }
+  .hero-stats { display:flex; justify-content:center; gap:1.5rem; flex-wrap:wrap; margin-bottom:2rem; }
+  .stat { background:white; border:2px solid var(--border); border-radius:16px; padding:0.8rem 1.5rem; text-align:center; }
+  .stat-num { font-size:1.6rem; font-weight:700; background:linear-gradient(135deg,var(--primary),var(--secondary)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+  .stat-label { font-size:0.75rem; color:var(--muted); }
+
+  /* notes */
+  .section { max-width:920px; margin:0 auto; padding:0 1.5rem 3rem; }
+  .section-title { font-size:1.2rem; font-weight:700; margin-bottom:1.2rem; display:flex; align-items:center; gap:0.5rem; }
+  .section-title::before { content:''; width:8px; height:8px; border-radius:50%; background:linear-gradient(135deg,var(--primary),var(--secondary)); display:block; }
+  .grade-tabs { display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:1.2rem; }
+  .grade-tab { padding:0.45rem 1rem; border-radius:20px; font-family:inherit; font-size:0.8rem; font-weight:700; cursor:pointer; border:2px solid var(--border); background:white; color:var(--muted); transition:all .2s; }
+  .grade-tab.active, .grade-tab:hover { background:linear-gradient(135deg,var(--primary),var(--secondary)); color:white; border-color:transparent; box-shadow:0 4px 12px #FF6B9D30; }
+  .notes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:1rem; }
+  .note-card { background:white; border-radius:16px; border:2px solid var(--border); overflow:hidden; cursor:pointer; transition:transform .2s,box-shadow .2s; animation:fadeUp .5s ease both; }
+  .note-card:hover { transform:translateY(-4px); box-shadow:0 12px 32px #C084FC25; }
+  @keyframes fadeUp { from{opacity:0;transform:translateY(16px)} to{opacity:1;transform:translateY(0)} }
+  .note-thumb { height:120px; overflow:hidden; background:#FFF0F6; display:flex; align-items:center; justify-content:center; }
+  .note-info { padding:0.7rem; }
+  .note-subject { font-size:0.7rem; font-weight:700; color:white; background:linear-gradient(135deg,var(--primary),var(--secondary)); padding:0.15rem 0.6rem; border-radius:10px; display:inline-block; margin-bottom:0.3rem; }
+  .note-title { font-size:0.85rem; font-weight:700; margin-bottom:0.2rem; }
+  .note-meta { font-size:0.72rem; color:var(--muted); }
+
+  /* form */
+  .form-section { max-width:580px; margin:0 auto; padding:0 1.5rem 4rem; }
+  #applySection { display:none; }
+  .login-prompt { background:white; border:2px solid var(--border); border-radius:24px; padding:2.5rem; text-align:center; }
+  .login-prompt p { color:var(--muted); margin-bottom:1.5rem; }
+  .form-card { background:white; border-radius:24px; border:2px solid var(--border); padding:2rem; box-shadow:0 8px 32px #F9A8D420; }
+  .form-card h2 { font-size:1.2rem; font-weight:700; background:linear-gradient(135deg,var(--primary),var(--secondary)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; margin-bottom:0.3rem; }
+  .form-card > p { font-size:0.82rem; color:var(--muted); margin-bottom:1.5rem; }
+  .form-group { margin-bottom:1.1rem; }
+  .form-group label { display:block; font-size:0.82rem; font-weight:700; margin-bottom:0.4rem; }
+  .form-group label span { color:var(--primary); }
+  .form-group select,.form-group input,.form-group textarea { width:100%; padding:0.65rem 1rem; border:2px solid var(--border); border-radius:12px; font-family:inherit; font-size:0.88rem; color:var(--text); background:var(--bg); outline:none; transition:border-color .2s; }
+  .form-group select:focus,.form-group input:focus,.form-group textarea:focus { border-color:var(--primary); background:white; }
+  .form-group textarea { resize:vertical; min-height:70px; }
+  .upload-area { border:2px dashed var(--border); border-radius:12px; padding:1.5rem; text-align:center; cursor:pointer; transition:all .2s; background:var(--bg); }
+  .upload-area:hover { border-color:var(--primary); background:#FFF0F6; }
+  .upload-icon { font-size:1.8rem; margin-bottom:0.4rem; }
+  .upload-text { font-size:0.82rem; color:var(--muted); }
+  .submit-btn { width:100%; padding:0.85rem; background:linear-gradient(135deg,var(--primary),var(--secondary)); color:white; border:none; border-radius:12px; font-family:inherit; font-size:0.95rem; font-weight:700; cursor:pointer; transition:transform .15s,box-shadow .15s; box-shadow:0 4px 16px #FF6B9D35; }
+  .submit-btn:hover:not(:disabled) { transform:translateY(-2px); box-shadow:0 8px 24px #FF6B9D45; }
+  .submit-btn:disabled { opacity:0.6; cursor:not-allowed; }
+
+  /* admin panel */
+  .admin-panel { max-width:700px; margin:0 auto; padding:0 1.5rem 4rem; display:none; }
+  .admin-card { background:white; border-radius:24px; border:2px solid #FCD34D; padding:2rem; }
+  .admin-card h2 { font-size:1.2rem; font-weight:700; color:#92400E; margin-bottom:1.2rem; }
+  .pending-card { display:flex; align-items:center; gap:1rem; padding:1rem; border:2px solid var(--border); border-radius:12px; margin-bottom:0.8rem; }
+  .approve-btn { background:linear-gradient(135deg,#34D399,#059669); color:white; border:none; border-radius:10px; padding:0.45rem 0.9rem; font-family:inherit; font-size:0.8rem; font-weight:700; cursor:pointer; }
+  .reject-btn { background:linear-gradient(135deg,#F87171,#DC2626); color:white; border:none; border-radius:10px; padding:0.45rem 0.9rem; font-family:inherit; font-size:0.8rem; font-weight:700; cursor:pointer; }
+  .load-btn { background:var(--bg); border:2px solid var(--border); border-radius:10px; padding:0.5rem 1rem; font-family:inherit; font-size:0.85rem; font-weight:700; color:var(--text); cursor:pointer; margin-bottom:1rem; transition:all .2s; }
+  .load-btn:hover { border-color:var(--primary); color:var(--primary); }
+
+  /* modal / toast */
+  .modal-overlay { position:fixed; inset:0; background:rgba(45,27,78,0.55); backdrop-filter:blur(4px); z-index:500; display:none; align-items:center; justify-content:center; }
+  .modal-overlay.show { display:flex; }
+  .modal { background:white; border-radius:24px; padding:2rem; max-width:400px; width:90%; text-align:center; animation:popIn .3s cubic-bezier(.34,1.56,.64,1); }
+  @keyframes popIn { from{transform:scale(.8);opacity:0} to{transform:scale(1);opacity:1} }
+  .modal-icon { font-size:2.8rem; margin-bottom:0.8rem; }
+  .modal h3 { font-size:1.1rem; font-weight:700; margin-bottom:0.4rem; }
+  .modal p { font-size:0.85rem; color:var(--muted); margin-bottom:1.2rem; }
+  .modal-btn { background:linear-gradient(135deg,var(--primary),var(--secondary)); color:white; border:none; border-radius:12px; padding:0.65rem 1.8rem; font-family:inherit; font-size:0.95rem; font-weight:700; cursor:pointer; }
+  .toast { position:fixed; bottom:2rem; left:50%; transform:translateX(-50%) translateY(100px); background:linear-gradient(135deg,var(--primary),var(--secondary)); color:white; padding:0.75rem 1.5rem; border-radius:20px; font-weight:700; font-size:0.88rem; box-shadow:0 8px 24px #FF6B9D45; transition:transform .4s cubic-bezier(.34,1.56,.64,1); z-index:999; }
+  .toast.show { transform:translateX(-50%) translateY(0); }
+  footer { text-align:center; padding:2rem; font-size:0.78rem; color:var(--muted); border-top:2px solid var(--border); }
+</style>
+</head>
+<body>
+
+<!-- ナビ -->
+<nav>
+  <div class="nav-logo">📚 まとめNOTE</div>
+  <div class="nav-right">
+    <button class="nav-btn" id="loginBtn" onclick="loginWithGoogle()">Googleでログイン</button>
+    <div id="userInfo">
+      <span id="userName"></span>
+      <button class="logout-btn" onclick="logout()">ログアウト</button>
+    </div>
+    <button class="nav-btn" onclick="scrollTo2('#apply')">＋ 追加申請</button>
+  </div>
+</nav>
+
+<!-- ヒーロー -->
+<section class="hero">
+  <h1>みんなのノートで<br><span class="grad">もっと賢くなろう</span></h1>
+  <p>まとめノートをみんなで共有。他の人のまとめ方を参考にするだけで理解がぐんと深まる！</p>
+  <div class="hero-stats">
+    <div class="stat"><div class="stat-num" id="cntNotes">0</div><div class="stat-label">公開ノート数</div></div>
+    <div class="stat"><div class="stat-num">6</div><div class="stat-label">対応学年</div></div>
+  </div>
+</section>
+
+<!-- ノート一覧 -->
+<section class="section" id="notes">
+  <div class="section-title">ノートを探す</div>
+  <div class="grade-tabs" id="gradeTabs">
+    <button class="grade-tab active" data-grade="all">すべて</button>
+    <button class="grade-tab" data-grade="中1">中学1年</button>
+    <button class="grade-tab" data-grade="中2">中学2年</button>
+    <button class="grade-tab" data-grade="中3">中学3年</button>
+    <button class="grade-tab" data-grade="高1">高校1年</button>
+    <button class="grade-tab" data-grade="高2">高校2年</button>
+    <button class="grade-tab" data-grade="高3">高校3年</button>
+  </div>
+  <div class="notes-grid" id="notesGrid">
+    <p style="color:var(--muted);grid-column:1/-1;text-align:center;padding:2rem">読み込み中…</p>
+  </div>
+</section>
+
+<!-- 申請フォーム -->
+<section class="form-section" id="apply">
+  <!-- 未ログイン時 -->
+  <div class="login-prompt" id="loginPrompt">
+    <div style="font-size:2rem;margin-bottom:0.8rem">🔒</div>
+    <p>ノートの追加申請にはログインが必要です</p>
+    <button class="nav-btn" onclick="loginWithGoogle()">Googleでログイン</button>
+  </div>
+
+  <!-- ログイン後 -->
+  <div id="applySection">
+    <div class="form-card">
+      <h2>📝 ノート追加申請</h2>
+      <p>申請後、管理者が確認してから公開されます。単元名・分野名の記入は必須です。</p>
+
+      <div class="form-group">
+        <label>学年 <span>*</span></label>
+        <select id="fGrade">
+          <option value="">選択してください</option>
+          <option value="中1">中学1年</option>
+          <option value="中2">中学2年</option>
+          <option value="中3">中学3年</option>
+          <option value="高1">高校1年</option>
+          <option value="高2">高校2年</option>
+          <option value="高3">高校3年</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>教科 <span>*</span></label>
+        <select id="fSubject">
+          <option value="">選択してください</option>
+          <option>国語</option><option>数学</option><option>英語</option>
+          <option>理科</option><option>社会</option><option>物理</option>
+          <option>化学</option><option>生物</option><option>歴史</option>
+          <option>地理</option><option>その他</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>単元名・分野名 <span>*</span></label>
+        <input type="text" id="fUnit" placeholder="例：二次方程式、明治維新、光合成など">
+      </div>
+      <div class="form-group">
+        <label>コメント（任意）</label>
+        <textarea id="fComment" placeholder="ノートの特徴や補足があればどうぞ"></textarea>
+      </div>
+      <div class="form-group">
+        <label>ノート画像 <span>*</span></label>
+        <div class="upload-area" onclick="document.getElementById('fFile').click()">
+          <div class="upload-icon">📸</div>
+          <div class="upload-text" id="uploadText">クリックして画像を選択<br><small>JPG・PNG 対応</small></div>
+          <input type="file" id="fFile" accept="image/*" style="display:none" onchange="updateFileName(this)">
+        </div>
+      </div>
+      <button class="submit-btn" id="submitBtn" onclick="submitForm()">申請する 🚀</button>
+    </div>
+  </div>
+</section>
+
+<!-- 管理者パネル -->
+<section class="admin-panel" id="adminPanel">
+  <div class="admin-card">
+    <h2>🛡️ 管理者パネル — 承認待ち申請</h2>
+    <button class="load-btn" onclick="loadPending()">🔄 申請一覧を読み込む</button>
+    <div id="pendingList"></div>
+  </div>
+</section>
+
+<footer>© 2024 まとめNOTE &nbsp;|&nbsp; 管理者・副管理者のみがファイルを承認・管理できます</footer>
+
+<!-- モーダル -->
+<div class="modal-overlay" id="modalOverlay">
+  <div class="modal">
+    <div class="modal-icon">🎉</div>
+    <h3>申請を受け付けました！</h3>
+    <p>管理者が確認後、ノートを公開します。しばらくお待ちください。</p>
+    <button class="modal-btn" onclick="closeModal()">とじる</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  // ログイン状態によってloginPromptを切り替え
+  // (モジュール側のonAuthStateChangedで制御済み)
+  // 未ログイン時はloginPromptを表示
+  document.getElementById('loginPrompt').style.display = 'block';
+</script>
+</body>
+</html>
